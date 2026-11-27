@@ -1,6 +1,4 @@
-<p align="center">
-  <img src="docs/banner.png" alt="Frutiger²" width="720">
-</p>
+<img src="docs/banner.jpg" alt="Frutiger²" width="100%">
 
 <p align="center">
   <b>GTA VI — the Xbox Series X build, running natively on Windows, on an RX 6800.</b><br>
