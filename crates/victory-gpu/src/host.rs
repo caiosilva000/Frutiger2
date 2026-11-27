@@ -646,8 +646,18 @@ static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atom
 /// pipeline library call that no line of the log tied to them.
 /// `VICTORY_TRAIL=0`: nothing is kept and nothing is said.
 static TRAIL: Mutex<std::collections::VecDeque<(u64, u32, String)>> = Mutex::new(std::collections::VecDeque::new());
-/// The entries kept.
-const TRAIL_MOST: usize = 96;
+/// The entries kept. A device is removed some 40-110 s after `late` starts
+/// (`VICTORY_LATE_WAIT`), at 30 submissions a frame and 4-7 frames a second:
+/// 96 entries held the last 0.6 s and the sweeps of idle staging buffers took
+/// most of those. 256 covers 1.7 s of submissions, and the sweeps have a ring
+/// of their own ([`TRAIL_SWEEPS`]) so they cannot evict them.
+const TRAIL_MOST: usize = 256;
+
+/// Routine churn that would otherwise fill [`TRAIL`]: staging buffers of
+/// textures let go, which happens on most submissions.
+static TRAIL_SWEEPS: Mutex<std::collections::VecDeque<(u64, String)>> = Mutex::new(std::collections::VecDeque::new());
+/// The sweeps kept.
+const SWEEP_MOST: usize = 16;
 
 fn trail_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
@@ -678,6 +688,20 @@ pub(crate) fn trail(what: impl FnOnce() -> String) {
         trail.pop_front();
     }
     trail.push_back(entry);
+}
+
+/// [`trail`] for routine churn ([`TRAIL_SWEEPS`]), which must not push the
+/// submissions out of the ring.
+pub(crate) fn trail_sweep(what: impl FnOnce() -> String) {
+    if !trail_on() {
+        return;
+    }
+    let entry = (now_us(), what());
+    let mut sweeps = TRAIL_SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+    if sweeps.len() >= SWEEP_MOST {
+        sweeps.pop_front();
+    }
+    sweeps.push_back(entry);
 }
 
 /// What the submitting thread is doing (0 nothing: between submissions,
@@ -718,6 +742,12 @@ pub(crate) fn removal_context() -> String {
     let _ = write!(text, "; the last {} things done, newest last:", trail.len());
     for (at, thread, what) in trail.iter() {
         let _ = write!(text, "\n  {:.1} ms before, thread {thread}: {what}", ms(*at));
+    }
+    drop(trail);
+    let sweeps = TRAIL_SWEEPS.lock().unwrap_or_else(|e| e.into_inner());
+    let _ = write!(text, "; of the sweeps, the last {}:", sweeps.len());
+    for (at, what) in sweeps.iter() {
+        let _ = write!(text, "\n  {:.1} ms before: {what}", ms(*at));
     }
     text
 }
@@ -2336,7 +2366,14 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// landings do not come here: `crate::land` has threads of its own.)
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
+    // On by default; `VICTORY_WIDE_MERGE=0` turns it off. It was opt-in until
+    // it was measured: cb5 (serial) 440 pieces in 11.0 ms, 671 in 23.6, 859 in
+    // 30.2; cb6 (this, eight threads) 405 in 9.8, 670 in 19.5, 808 in 23.1,
+    // and a matched pair of in-world frames put copy-back at 13.9 ms against
+    // 26.4 for the same 1,460 draws. Less than eight times better because the
+    // pieces contend on the watch's guards and on `watch::landing`'s pages,
+    // which is why the gain is 7-9 ms of the frame and not 25.
+    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_none_or(|v| v != "0"))
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -2940,6 +2977,28 @@ fn flying() -> bool {
     line.settling || line.line.iter().any(|l| matches!(l, Late::Run(_)))
 }
 
+/// Whether a shadow copy's refresh must wait for the flights in the air
+/// ([`late`]): their shaders are reading those copies right now.
+///
+/// Every other thing done between sending a submission and waiting for it is
+/// already guarded — [`late_blocked`] stops preparing a list whose memory a
+/// flight writes. The refresh was not, and it is the one that rewrites memory
+/// a running command is reading: `Shadow::update` copies the title's bytes
+/// into the shadow copy the card was handed. Rewriting it mid-flight is a
+/// command that was well formed when it was sent and whose input changed
+/// underneath it, which the driver reports as `DXGI_ERROR_DEVICE_RESET`
+/// (`0x887A0007`) with **no** debug-layer error and **no** breadcrumbs — which
+/// is exactly what every `late` run has produced.
+///
+/// `VICTORY_LATE_HOLD=0` refreshes anyway, for the A/B.
+pub(crate) fn hold_refresh() -> bool {
+    if !flying() {
+        return false;
+    }
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_HOLD").is_none_or(|v| v != "0"))
+}
+
 /// With flights in the air ([`late`]): why `runs` cannot be prepared
 /// before they are settled, if so. Preparing reads title memory on the
 /// CPU (the title's buffer copies, fills of upload memory, textures) and
@@ -3259,8 +3318,32 @@ fn stale_under_flights(runs: &[&HostList]) -> Vec<(std::sync::Arc<crate::shadow:
         spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
         return spans;
     }
+    if merge_under() {
+        // The same merge without `late`: the flights are in the air anyway,
+        // but here they are settled at the end of the frame, so the merge
+        // only has to keep the refresh from going a submission late. What it
+        // saves is the settle in the middle of the frame -- "title memory
+        // changed under shader writes" was 16.5 ms of a 152.6 ms frame in
+        // lt1, and 226 ms of a 900 ms one. It is off by default because a
+        // byte both the title and a flight's shader write is then the
+        // title's if the shader wrote it first, which is a race the title
+        // does not have on the console.
+        let mut runs_left = if card_steps::stage() > 0 { 4096 } else { 512 };
+        UNDER_SCAN.fetch_add(scanning.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        spans.retain(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left));
+        return spans;
+    }
     spans.retain(|(shadow, from, to)| shadow.stale_under_writes(*from, *to - *from));
     spans
+}
+
+/// `VICTORY_MERGE_UNDER=1`: the title's bytes that land in a range a flight's
+/// shaders may write are merged into the copy ([`stale_under_flights`]) rather
+/// than the flights being settled first, without any of the rest of `late`.
+/// Off by default.
+fn merge_under() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_MERGE_UNDER").is_some_and(|v| v == "1"))
 }
 
 /// How many parts of submissions, and lists, the line's thread gives to the
@@ -3683,7 +3766,7 @@ struct RelayBack {
 fn relay_hand_back(back: &[Declared]) -> RelayBack {
     let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
     for (shadow, declared) in back {
-        if shadow.carded() {
+        if shadow.carded() || shadow.in_place() {
             continue;
         }
         let mut spans: Vec<(usize, usize)> = Vec::new();
@@ -3858,10 +3941,6 @@ fn late_line(frames: f64) {
         );
     }
     card_steps::log(frames);
-    crate::port::log(frames);
-    crate::port_cbv::log(frames);
-    crate::watch::port_guard_line(frames);
-    crate::port_journal::line(frames);
     crate::picked::log(frames);
     #[cfg(feature = "diagnostics")]
     log_blame(frames);
@@ -4102,7 +4181,7 @@ fn hand_back(back: &[Declared]) {
         // threads), then the merges, in order, as below.
         let mut work: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, usize)> = Vec::new();
         for (shadow, declared) in back {
-            if shadow.carded() {
+            if shadow.carded() || shadow.in_place() {
                 continue;
             }
             let mut sorted = declared.clone();
@@ -4133,8 +4212,8 @@ fn hand_back(back: &[Declared]) {
         return;
     }
     for (shadow, declared) in back {
-        if shadow.carded() {
-            // Done before (`Host::card_back`).
+        if shadow.carded() || shadow.in_place() {
+            // Done before (`Host::card_back`), or nothing to do (in place).
             shadow.copy_back_done(declared);
             continue;
         }
@@ -5316,6 +5395,8 @@ impl Host {
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
                 // of its copy and of title memory): several at a time.
+                #[cfg(feature = "diagnostics")]
+                let merging = std::time::Instant::now();
                 let fetched = *data;
                 let counts: std::sync::Arc<Vec<std::sync::atomic::AtomicUsize>> =
                     std::sync::Arc::new((0..plan.ranges.len()).map(|_| std::sync::atomic::AtomicUsize::new(0)).collect());
@@ -5344,7 +5425,18 @@ impl Host {
                 for (written, count) in written.iter_mut().zip(counts.iter()) {
                     *written += count.load(Ordering::Relaxed);
                 }
+                // Counted where the CPU's own merge is (`BackSyncUs`): it is
+                // the same job on the same bytes, and the frame line's
+                // "putting them back" is the whole of it either way.
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::BackSyncUs, merging.elapsed().as_micros() as u64);
+                    add(C::BackDiffer, pieces.len() as u64);
+                }
             } else {
+                #[cfg(feature = "diagnostics")]
+                let merging = std::time::Instant::now();
                 let mut title = Vec::new();
                 for &(i, lo, hi, at) in &pieces {
                     // SAFETY: the mapping of the fetched bytes, `total` of
@@ -5353,6 +5445,12 @@ impl Host {
                     let merged = plan.ranges[i].shadow.card_merge(lo, gpu, &mut title);
                     plan.ranges[i].shadow.walls_merged(gpu.len(), merged);
                     written[i] += merged;
+                }
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::copystat::{C, add};
+                    add(C::BackSyncUs, merging.elapsed().as_micros() as u64);
+                    add(C::BackDiffer, pieces.len() as u64);
                 }
             }
         }
@@ -5371,6 +5469,23 @@ impl Host {
         // Behind what the title's queues were given before it.
         crate::queue::before_sync();
         let _ = self.submit(runs, &[], false);
+    }
+
+    /// [`Host::execute`] of several parts of a queue's held submissions in
+    /// one: `parts` names the list each part begins at, as [`execute_parts`]
+    /// does for the relay's. Waited for once, at the end of the last part.
+    ///
+    /// Why: on this title the card runs a submission in 1.85 ms and then
+    /// sits idle 2.88 ms until the next (timeline: 36.3 submissions a frame,
+    /// 66.99 ms running, 104.40 ms idle between them). 5-9 of those round
+    /// trips a frame are parts standing at waits that are met already
+    /// (`C::PartsTogether`, `queue::ready_part`), and each one costs a card
+    /// turnaround for nothing.
+    pub(crate) fn execute_parts_waited(&self, lists: &[crate::list::Detached], order: &[usize], parts: &[usize]) {
+        // Behind what the title's queues were given before it.
+        crate::queue::before_sync();
+        let runs: Vec<&HostList> = order.iter().map(|&i| lists[i].host()).collect();
+        let _ = self.submit(&runs, parts, false);
     }
 
     /// A queue's submission with [`late`]: the host lists `lists`, taken
@@ -5558,6 +5673,19 @@ impl Host {
             if flights > 0 {
                 submitting(2, flights);
                 let waiting = std::time::Instant::now();
+                trail(|| {
+                    let lists: usize = items
+                        .iter()
+                        .filter_map(|i| match i {
+                            Late::Run(f) => Some(f.order.len()),
+                            _ => None,
+                        })
+                        .sum();
+                    format!(
+                        "settling: waiting for the card on {} submissions of {lists} lists, fence at {}",
+                        flights, *submitted
+                    )
+                });
                 // SAFETY: the fence and event are ours, under the
                 // submission lock; `submitted` is the last value signalled.
                 unsafe {
@@ -5975,6 +6103,27 @@ impl Host {
                 firsts.iter_mut().for_each(|first| *first += 1);
             }
             let cuts: Vec<usize> = parts.iter().filter_map(|&n| firsts.get(n).copied()).collect();
+            // The cuts are what a device removal has to name: `late` sends a
+            // frame's lists as one submission but the queue takes them in
+            // pieces, and a removal "internally" names no command at all.
+            trail(|| {
+                let mut shape = String::new();
+                let mut from = 0;
+                for to in cuts.iter().copied().chain([lists.len()]) {
+                    use std::fmt::Write as _;
+                    if !shape.is_empty() {
+                        shape.push_str(", ");
+                    }
+                    let _ = write!(shape, "{}", to - from);
+                    from = to;
+                }
+                format!(
+                    "submission {} sent ahead: {} lists in cuts [{shape}], {} on the card before it",
+                    *submitted,
+                    lists.len(),
+                    *submitted - 1
+                )
+            });
             // SAFETY: closed lists; the fence is ours.
             let signalled = unsafe {
                 let mut from = 0;
@@ -6035,6 +6184,7 @@ impl Host {
         submitting(2, runs.len());
         for (_i, &(group, _kind)) in groups.iter().enumerate() {
             *submitted += 1;
+            trail(|| format!("submission {} sent: {} lists, {} lists in this group, {} on the card before it", *submitted, runs.len(), group.len(), *submitted - 1));
             let started = std::time::Instant::now();
             // SAFETY: closed lists; the fence and event are ours.
             unsafe {
@@ -6051,9 +6201,11 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
+                        trail(|| format!("submission {} signalled, waiting for the card", *submitted));
                         WaitForSingleObject(self.event, INFINITE);
                         stood(started);
                         working(true);
+                        trail(|| format!("submission {} done, {} ms on the card", *submitted, started.elapsed().as_millis()));
                     }
                     Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
                 }
@@ -6125,7 +6277,11 @@ impl Host {
             ));
         }
         submitting(3, runs.len());
-        stage.next("submit: copying back");
+        trail(|| format!("submission {} copied back from the card: starting, {} ranges to title", this_submission, declared.len()));
+        // Split into its parts: a timeline of the world's frames put 19 ms a
+        // frame in this one span (tl1, 30 frames, mean 204.6 ms), and the
+        // span held five different jobs.
+        stage.next("copying back: the card's copies");
         // What shaders wrote goes back before the bottom-of-pipe writes,
         // which tell the title the GPU is done; each range once per
         // submission, however many dispatches declared it (the world's
@@ -6136,6 +6292,7 @@ impl Host {
         if let Some(card) = &card {
             self.card_back(card, &mut submitted, &mut std::collections::HashSet::new());
         }
+        stage.next("copying back: into title memory");
         let back = crate::picked::with(declared, &picked.written);
         hand_back(&back);
         if let Some(card) = card {
@@ -6155,6 +6312,8 @@ impl Host {
             add(C::NothingBackUs, gpu.as_micros() as u64);
         }
         COPY_BACK[0].fetch_add(copying.elapsed().as_micros() as u64, Ordering::Relaxed);
+        trail(|| format!("submission {} copied back in {} ms", this_submission, copying.elapsed().as_millis()));
+        stage.next("copying back: read-backs");
         for list in runs {
             // Read backs first: a value written at the bottom of the pipe
             // may be what tells the title that they are there.
@@ -6163,6 +6322,7 @@ impl Host {
                 what.write(at as *mut u8, bytes);
             }
         }
+        stage.next("copying back: the tail");
         self.log_messages();
         submitting(0, 0);
         #[cfg(feature = "diagnostics")]
@@ -7863,13 +8023,15 @@ fn split_line(frames: f64) {
     let a: Vec<f64> = crate::watch::asks().iter().map(|&n| n as f64 / frames).collect();
     let h: Vec<f64> = crate::draw::HEAP_SPLIT.iter().map(|n| n.swap(0, Ordering::Relaxed) as f64 / 1e6 / frames).collect();
     let s: Vec<f64> = crate::shadow::send_stats().iter().map(|&n| n as f64 / frames).collect();
+    let k: Vec<f64> = crate::shadow::check_stats().iter().map(|&n| n as f64 / frames).collect();
     tracing::info!(
         "preparing per frame, the submitting thread: {:.1} ms asking the write watch ({:.1} of them finding what to ask), {:.1} putting the title's bytes under flights' \
          writes, {:.1} in the lists' steps (refreshes {:.1} in {:.0} flushes of {:.0}, {:.0} of them known to copy nothing, {:.0} on \
          several threads, {:.1} one at a time in {:.0} before shader writes; copies and fills {:.1}, the refreshes before copies among them), {:.1} snapshots, {:.1} for copies in the \
          card's memory, {:.1} sending the lists (VICTORY_LIGHT_REFRESH is {}); ahead of these {:.1} waiting for the submission lock, {:.1} \
          planning steps done on the card, {:.1} waiting for flights, {:.1} the heaps' records and what is swept; at the end {:.1} waiting \
-         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY)",
+         for the heaps' records; asked early by a thread of its own {:.0} pieces of 2 MiB, {:.1} ms (VICTORY_ASK_EARLY); the checks \
+         behind those refreshes {:.0} spans, {:.1} ms on all threads, {:.1} MB found clean",
         ms[0],
         ms[8],
         ms[1],
@@ -7893,6 +8055,9 @@ fn split_line(frames: f64) {
         ms[15],
         e[0],
         e[1] / 1e3,
+        k[0],
+        k[1] / 1e6,
+        k[2] / 1048576.0,
     );
     tracing::info!(
         "asking about title memory per frame, all threads: {:.0} kernel askings over {:.0} MB ({:.1} ms, {:.0} pages of 4 KiB found \
@@ -7920,11 +8085,14 @@ fn split_line(frames: f64) {
     );
     tracing::info!(
         "the pass over the heap's views per frame: {:.1} ms looking at slots, {:.1} their copies' spans and refreshes, {:.1} textures; the \
-         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close",
+         first two beside the recording (VICTORY_HEAP_PASS_ASIDE), {:.1} ms waited for at the lists' close; texture asks answered from \
+         the memo {:.0} of {:.0} kept a frame (VICTORY_MAPPED_REASK)",
         h[0],
         h[1],
         h[2],
         aside::WAITED.swap(0, Ordering::Relaxed) as f64 / 1e3 / frames,
+        crate::texture::MAPPED_MEMO[0].swap(0, Ordering::Relaxed) as f64 / frames,
+        crate::texture::MAPPED_MEMO[1].swap(0, Ordering::Relaxed) as f64 / frames,
     );
 }
 
@@ -8573,10 +8741,40 @@ impl Batch {
         let before = [0, 2].map(|i| PREPARING[i].load(Ordering::Relaxed));
         // Those known to copy nothing are said so here, unless they are very
         // many: then beside the others.
-        const FEW: usize = 256;
+        //
+        // `VICTORY_REFRESH_WIDE=1` takes the threaded road from 16 spans
+        // instead of 256, so a frame's ~50 flushes of ~100 spans each decide
+        // on the threads beside. Measured in rf1: a wash (2.7 against 3.5
+        // microseconds a span at like spans), because what a flush costs is
+        // the guards' walk and the copies, not the decision. Off.
+        fn refresh_wide() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let default_on = || *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_WIDE").is_some_and(|v| v != "0"));
+            #[cfg(feature = "diagnostics")]
+            let on = crate::ab::pick("VICTORY_REFRESH_WIDE").unwrap_or_else(default_on);
+            #[cfg(not(feature = "diagnostics"))]
+            let on = default_on();
+            on
+        }
+        /// Whether those known to copy nothing are dropped before the threads
+        /// are woken, however many there are (`VICTORY_REFRESH_FILTER=1`: off,
+        /// the rest on the threads). Measured in gd7/gd8 and it loses: the
+        /// world's frames went from 17-18 ms of refreshes to 34.4, because
+        /// `Shadow::nothing_new` is not cheap -- it takes three locks and walks
+        /// the journal's written pages -- and done one after another it pays
+        /// ~7 microseconds a span where eight threads paid ~3. Off.
+        fn refresh_filter() -> bool {
+            static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            let default_on = || *ON.get_or_init(|| std::env::var("VICTORY_REFRESH_FILTER").is_ok_and(|v| v.trim() == "1"));
+            #[cfg(feature = "diagnostics")]
+            let on = crate::ab::pick("VICTORY_REFRESH_FILTER").unwrap_or_else(default_on);
+            #[cfg(not(feature = "diagnostics"))]
+            let on = default_on();
+            on
+        }
         let mut spans = spans;
-        // (Renderer port #6: on the threads beside, whatever their number.)
-        let many = spans.len() > FEW || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4;
+        let few = if refresh_wide() { 16 } else { 256 };
+        let many = !refresh_filter() && (spans.len() > few || crate::watch::port_guard_plan() && spans.len() + due.len() >= 4);
         if !many {
             let _known = crate::timeline::span("refreshes in front: those known to copy nothing");
             #[cfg(feature = "diagnostics")]
@@ -8848,7 +9046,11 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // mapping beside it is written when that is done.)
     let whole = read(src, dst, len) || title_dst && crate::watch::again_after_change(since, || read(src, dst, len));
     #[cfg(feature = "diagnostics")]
-    crate::copystat::add(crate::copystat::C::MoveUs, moved.elapsed().as_micros() as u64);
+    {
+        let us = moved.elapsed().as_micros() as u64;
+        crate::copystat::add(crate::copystat::C::MoveUs, us);
+        crate::copystat::moved(len, us);
+    }
     if whole {
         return;
     }
@@ -9367,6 +9569,15 @@ impl Meter {
             crate::shadow::exact_line(frames);
             crate::descriptor::sync_line(frames);
             late_line(frames);
+            // The renderer ports' counters, printed whether or not `late` is
+            // on: each of these returns at once unless its switch is on (or,
+            // under `VICTORY_AB`, the current phase has it). They used to sit
+            // inside `late_line`, which returns at once without `late`, so a
+            // port could never be read on a run that stayed up.
+            crate::port::log(frames);
+            crate::port_cbv::log(frames);
+            crate::watch::port_guard_line(frames);
+            crate::port_journal::line(frames);
             crate::queue::behind_line(frames);
             card_clock_line(frames, ms);
             upq::line(frames);

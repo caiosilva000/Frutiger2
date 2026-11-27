@@ -336,6 +336,47 @@ pub extern "system" fn XMemAllocDefault(size: usize, attributes: u64) -> *mut c_
     let Some(layout) = layout(size, attributes) else {
         return std::ptr::null_mut();
     };
+    // The big ones write-watched: `GetWriteWatch` refuses a range whole if
+    // one page in it is not write-watchable, and only `VirtualAlloc` with
+    // `MEM_WRITE_WATCH` makes private memory watchable. The title's large
+    // buffers (its 21 MB one among them) come through here, and a copy that
+    // covered one was refused whole and fell to the guards (`watch_xmem_alloc`).
+    if size >= PAGE && layout.align() <= PAGE && watch_xmem_alloc() {
+        if let Some(total) = layout.size().checked_add(PAGE) {
+            // SAFETY: a fresh private allocation; the page before `user`
+            // holds the header, so `user` is 64 KiB-aligned.
+            let base = unsafe {
+                VirtualAlloc(
+                    std::ptr::null(),
+                    total,
+                    MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH,
+                    PAGE_READWRITE,
+                )
+            }
+            .cast::<u8>();
+            if !base.is_null() {
+                // SAFETY: `total >= PAGE + size`, `HEADER <= PAGE`.
+                let user = unsafe {
+                    let user = base.add(PAGE);
+                    // (A size of `usize::MAX` says the block is a watched
+                    // `VirtualAlloc` and its base is in the second word.)
+                    user.sub(HEADER)
+                        .cast::<[usize; 2]>()
+                        .write([usize::MAX, base as usize]);
+                    user
+                };
+                victory_gpu::title_memory_allocated(user as usize, size);
+                if size >= MIB {
+                    tracing::info!(
+                        at = format_args!("{user:p}"),
+                        size = format_args!("{size:#x}"),
+                        "XMemAllocDefault watched"
+                    );
+                }
+                return user.cast();
+            }
+        }
+    }
     // shortcut: the host heap's addresses lie above 2^40, unlike the
     // console's; nothing seen builds ray-tracing structures in this memory
     // (the title uses its GPU heap). Sub-allocate from a
@@ -371,11 +412,35 @@ pub extern "system" fn XMemFreeDefault(address: *mut c_void, attributes: u64) {
         }
         let user = address.cast::<u8>();
         let [size, align] = user.sub(HEADER).cast::<[usize; 2]>().read();
+        if size == usize::MAX {
+            // A watched `VirtualAlloc` block: the base is the second word
+            // (`XMemAllocDefault`).
+            let _changing = victory_gpu::title_memory_remapping();
+            victory_gpu::title_memory_freed(align, 0);
+            VirtualFree(align as *mut c_void, 0, MEM_RELEASE);
+            return;
+        }
         dealloc(
             user.sub(align),
             Layout::from_size_align_unchecked(size, align),
         );
     }
+}
+
+/// Whether large (>= 64 KiB) [`XMemAllocDefault`] blocks are given
+/// write-watched private memory (`VICTORY_WATCH_XMEM_ALLOC=0` turns it off).
+///
+/// A copy that covers a block the kernel cannot be asked about is refused
+/// whole and falls to the guards, which walk its blocks: the title's 21 MB
+/// buffer did that every frame. Watched, the kernel answers it.
+fn watch_xmem_alloc() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let default_on = || std::env::var_os("VICTORY_WATCH_XMEM_ALLOC").is_none_or(|v| v != "0");
+    #[cfg(feature = "diagnostics")]
+    let on = victory_gpu::switched("VICTORY_WATCH_XMEM_ALLOC").unwrap_or_else(default_on);
+    #[cfg(not(feature = "diagnostics"))]
+    let on = default_on();
+    *ON.get_or_init(|| on)
 }
 
 /// A retail console has no tools memory.
@@ -1213,14 +1278,25 @@ pub extern "system" fn XMemMapPhysicalPages(
     // until it is committed. A read of title memory in place must not fall
     // into that gap (`victory_gpu::title_memory_remapping`).
     let _changing = victory_gpu::title_memory_remapping();
-    unmap(&mut physical, base, n * PAGE);
     let Some(pages) = pages else {
+        unmap(&mut physical, base, n * PAGE);
         return address;
     };
     let slices: Vec<Option<Slice>> = {
         let table = page_table();
         pages.iter().map(|page| table.pages.get(page).cloned()).collect()
     };
+    // Already showing exactly these slices: unmapping and mapping again
+    // would put back what is there, one `UnmapViewOfFile2` and one
+    // `MapViewOfFile3` per view, each taking the address space's lock. The
+    // title maps the same pages again and again while it streams.
+    if slices.iter().enumerate().all(|(i, want)| match (want, physical.slice_at(base + i * PAGE)) {
+        (Some(want), Some(have)) => want.index == have.index && Arc::ptr_eq(&want.section, &have.section),
+        _ => false,
+    }) {
+        return address;
+    }
+    unmap(&mut physical, base, n * PAGE);
     let mut i = 0;
     while i < n {
         let Some(first) = slices[i].clone() else {
@@ -1297,18 +1373,36 @@ pub fn map_alias(to: u64, from: u64, len: u64) -> bool {
     let mut physical = physical();
     // As in `XMemMapPhysicalPages`: no read in place meets the gap.
     let _changing = victory_gpu::title_memory_remapping();
+    // The slices first: a range whose source is not all mapped is refused
+    // before anything is unmapped, so a call that fails changes nothing.
+    let mut slices: Vec<Slice> = Vec::new();
+    if from != 0 {
+        slices.reserve(len.div_ceil(PAGE));
+        for k in (0..len).step_by(PAGE) {
+            let Some(slice) = physical.slice_at(from + k) else {
+                return false;
+            };
+            slices.push(slice);
+        }
+    }
     unmap(&mut physical, to, len);
-    for k in (0..len).step_by(PAGE) {
-        if from == 0 {
-            break;
-        }
-        let at = from + k;
-        let Some(slice) = physical.slice_at(at) else {
+    // One view per run of consecutive slices of one section, as
+    // `XMemMapPhysicalPages` maps them: a pool range of 256 pages used to be
+    // 256 `MapViewOfFile3` calls, each a system call under the address
+    // space's lock, and the title's page mappings waited behind them (run
+    // tl2: 64 ms of a streaming frame in `CopyPageMappingsBatchX` alone).
+    let mut i = 0;
+    while i < slices.len() {
+        let first = &slices[i];
+        let run = 1 + slices[i + 1..]
+            .iter()
+            .zip(1..)
+            .take_while(|(slice, k)| Arc::ptr_eq(&slice.section, &first.section) && slice.index == first.index + k)
+            .count();
+        if !map(&mut physical, to + i * PAGE, run * PAGE, first.clone()) {
             return false;
-        };
-        if !map(&mut physical, to + k, PAGE, slice) {
-            return false;
         }
+        i += run;
     }
     true
 }

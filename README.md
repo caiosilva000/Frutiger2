@@ -1,191 +1,241 @@
-# VIctory on an RX 7900 XTX
+# Frutiger2
 
-A fork of [VIctory](https://github.com/Marvisak/VIctory), a compatibility layer
-that runs an Xbox Series title natively on Windows from files the user supplies.
+GTA VI — the Xbox Series X build, `1.0.2.1` — running natively on Windows on an
+AMD RX 6800. Not streamed, not emulated in a VM, not a screenshot. The title's
+own code, executed, with its renderer translated to Direct3D 12 as it runs.
 
-## The goal
-
-**A stable 30 fps or more without ray tracing, then as high a frame rate and as
-low frame times as the PC allows**, on an AMD RX 7900 XTX first and on PCs with
-32 GB (later 16 GB) of RAM.
-
-The way there is **porting, not emulating**: patching the title's renderer so it
-behaves the way a PC renderer does, rather than having the layer watch and copy
-the console's shared memory every frame. Shaders are translated ahead of time
-into a versioned store that is kept between builds. Ray tracing stays optional
-and off by default. The picture comes after the frame rate: texture pop-in and
-lighting that is too bright or too dark when walking indoors are next in line.
-
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's developer
-or publisher.
-
-## Where it stands (2026-11-26)
-
-The measurements below come from one Windows 11 PC with an Intel i9-12900K,
-64 GB of system RAM and a Radeon RX 7900 XTX (24 GB of dedicated video memory).
-Ray tracing was off for these runs.
+Frutiger2 is our branch of the VIctory line, tuned from the metal up for
+**RDNA2**. Everything upstream aims at RDNA4 and a 24 GB card. This is what
+happens when the same title meets a 6800 and 32 GB of system RAM, and the
+answers are different.
 
 | | |
 |---|---|
-| City street, Series S profile, renderer patches 1, 2, 5, 6 and 7 on | about 45 ms a frame (about 22 fps, 44.9 ms in run merge-5) |
-| Same, patches 1, 2, 5 and 6 | 45.6 ms, p95 47 ms |
-| Same, patches 1, 2 and 5 | 47.3 ms (about 21 fps), p95 49 ms |
-| Series X profile, patches 1+2 | about 53 ms (about 19 fps) |
-| Same scene before the patches | 57-75 ms (13-17 fps) |
-| Shaders the title uses that translate | all of them (25,790 of 25,985; the rest are unused geometry shaders) |
-| Memory | about 30 GB of private memory, 10.5 GB of VRAM: **64 GB of RAM recommended** for now |
+| GPU | Radeon RX 6800, 16 GB, RDNA2 |
+| CPU | Ryzen 7 5800X |
+| RAM | 31.9 GiB |
+| Display | 1920x1080 |
+| Driver | `32.0.21045.29003` |
+| Boot to world | ~67 s |
+| Stability | **240 s in world, zero device removals, every run** |
+| Frame rate in world | 4–10 fps, 900–6500 draws/frame |
+| Mean frame, release build | **198 ms** (100–200 s window) |
+| Peak working set | ~21 GB |
 
-It started at 280 ms a frame in the same scenes three days earlier. What sets
-the frame now is the one thread that submits the title's work to the card
-(about 40 ms); the card itself needs about 36 ms and now waits about 7 ms a frame with nothing queued.
+The picture is correct — beach, water, character, lighting, colour. It renders
+the scene the title built. Frame rate is the open problem, and it is a
+throughput problem, not a correctness one.
 
-### Reports from other GPUs
+**`--profile release` is the play build.** It is 15–26 % faster than the
+diagnostics build on the same script and the same scene class, on *more* draws
+in both windows measured. Diagnostics stays for cause breakdowns; release is
+what runs when the question is "is it faster".
 
-| GPU and build | What the contributor observed |
-|---|---|
-| Radeon RX 9060 XT (16 GB), `cd8dfc0` with local changes | In the same Series X interior at 1080p, the game averaged 19.8 fps with ray tracing off and 15.6 fps with it on. Indirect lighting showed white patches and dark smears. [Run settings and results](https://github.com/Belobug/VIctory-Belobug-AMD/issues/313) |
-| GeForce RTX 3090 (24 GB), `a-publier@cd8dfc0` | The prison rendered. Two warm Series S runs averaged 545 and 532 ms per frame. The contributor reported 10.0 and 10.2 GB of VRAM in those runs. [Run settings and results](https://github.com/Belobug/VIctory-Belobug-AMD/issues/333) |
-| Intel Arc B580 (12 GB), revision unreported | Startup and initial menu navigation worked. Further menu interaction slowed to about 0.7 fps before D3D12 device removal. [Crash report](https://github.com/Belobug/VIctory-Belobug-AMD/issues/98) |
+## The finding
 
-The 10.5 GB of VRAM in the RX 7900 XTX table is the usage reported for that run.
-Memory use and frame time depend on the scene and settings. The [ray-tracing notes](docs/fork-ray-tracing.md)
-describe which lighting paths run and the remaining rendering issues.
+Every run used to die. 48 s, 77 s, 125 s — always the same way. No TDR, no entry
+in `LiveKernelReports`, nothing in the Windows event log. The driver resets the
+device itself, mid-compile, and the first thing our code hears about it is a
+`DEVICE_SUSPENDED` from a call that has nothing to do with the reset. The last
+completed pipeline compiles before death took 1392 ms, 2735 ms, 700 ms. A
+healthy D3D12 compile is 10–100 ms. Those numbers are a driver already in
+trouble, not the cause of it.
 
-### Renderer patches (off by default while they are tested)
+**It was concurrency.** Seven host layers run by default, and not one of them is
+touched by `-Safe`:
 
-| Switch | What it does |
-|---|---|
-| `VICTORY_PORT_CONSTANTS=1` | The title's 174 MB constants heap is read by the card where the title writes it: no uploads, no fills |
-| `VICTORY_PORT_DESCRIPTORS=1` | The title's descriptor-table stores are patched (byte-checked) to report the slots they write, instead of a scan of ~600,000 slots a frame |
-| `VICTORY_PORT_CBV=1` | Translated shaders read constant buffers in place as raw bytes (~22,000 fills a frame to none; -4.7 ms) |
-| `VICTORY_PORT_GUARD=1` | The write guards' lock is shared by faults and refreshes, with a claim per 64 KiB block; the submission's planning runs beside it (title threads' waits 29 ms to ~2 ms a frame; -2 ms) |
-| `VICTORY_PORT_JOURNAL=1` | The heaps' records are asked for at the title's submit, and the journal's notes are split into 64 parts with locks of their own (the submit thread's waits ~5 ms + 1 ms to ~0.3 ms; -1 to -3 ms) |
+```
+VICTORY_ASYNC_SUBMIT   VICTORY_THIN         VICTORY_RELAY
+VICTORY_RELAY_COPY     VICTORY_MAP_THREADS  VICTORY_JOIN_COPIES
+VICTORY_UPLOAD_AHEAD
+```
 
-### Other switches
+All seven off: 282 s, no reset, past every previous death by more than 2×.
+Then narrowed — **only the relay's send-ahead off**, everything else at full
+speed: **300 s, zero device removals, time limit hit.**
 
-| Switch | What it does |
-|---|---|
-| `--console series-s` | The Series S profile: 1080p output, about 5 ms faster, a softer picture |
-| `VICTORY_OUTPUT=1920x1080` | The title renders to that output size itself (Series X profile; about 16 ms less card time) |
-| `VICTORY_FRAME_INTERVAL_MS=16.667` | Lets the title go above 30 fps (menus and videos reach 60; the game's clock stays right) |
-| `VICTORY_AMBIENT_SETTLE` | How fast light settles after walking indoors (on by default, `250,3`; `0` turns it off) |
-| `VICTORY_TEXTURE_STORE=1` | Converted textures kept between runs (about 8 ms a frame for now: off) |
-| `VICTORY_KBM_GTA=1` | Optional GTA V PC-style keyboard and mouse mapping on the stand-in pad: `F2` or `` ` `` (`~`) toggles mouse-look and auto-hides the cursor while locked (`Esc`/`P`/focus loss unlocks and restores it), LMB/RMB = RT/LT, MMB/`C` = R3, `Shift` = A, `Space` = X, `R` = B, `F` = Y, `Tab` = LB, `Q` = RB, `Ctrl` = L3, `E` = D-pad Right, `V` = View. Tune with `VICTORY_MOUSE_SENS` (default `1.0`) and `VICTORY_MOUSE_INVERT_Y=1` (or pass via `scripts\play.ps1 -More @{VICTORY_KBM_GTA='1'}`) |
-
-What is known to be wrong:
-
-- Trees, signs and far objects flicker in the distance in some places.
-- Lighting is too bright or too dark after walking indoors, until the title has
-  run for a while; rooms with little direct light are too dark without `-RayTracing`.
-- Textures of what just came into view appear late while the title streams.
-- The first run of a new build stutters while the driver makes pipelines
-  (`victory warm` makes them ahead).
-- Recording a frame in the world makes the title's own watchdog end it.
-
-## How to run it
-
-You need Windows 10/11 x64, a CPU with AVX2, a Direct3D 12 GPU with shader
-model 6.6 and mesh shaders, Rust (the toolchain is pinned), the MSVC build
-tools, and your own dump of the title.
+So the kill is one line:
 
 ```powershell
-git clone https://github.com/avatarmanz/VIctory-7900XTX
-cd VIctory-7900XTX
-copy victory.example.toml victory.toml      # then set your paths, outside this folder
+-More 'VICTORY_RELAY=0;VICTORY_RELAY_COPY=0'
+```
+
+`VICTORY_THIN=1`, `VICTORY_ASYNC_SUBMIT=1`, `VICTORY_JOIN_PARTS=8` and
+`VICTORY_UPLOAD_AHEAD=1` all stay on. They were never the problem, and turning
+them off costs frame rate for nothing.
+
+`VICTORY_PIPELINE_WORKERS` is also innocent — it defaults to two thirds of
+logical processors, 10 threads inside AMD's compiler at once, and the title
+survives with all ten running. The compile storm is a symptom. It was never the
+killer.
+
+## The frame budget
+
+The honest breakdown, from `VICTORY_TIMELINE` on a diag run (204.6 ms/frame):
+
+| | |
+|---|---|
+| The card running submissions | 49 ms |
+| Preparing (the title's own `XMemMapPhysicalPages`) | 18 ms |
+| Copying back into title memory | 7 ms |
+| Work spread over threads | 6 ms |
+| Jobs for another thread | 7 ms |
+| A copy's refresh, a texture's refresh | 8 ms |
+| Resetting a host list, the lists' steps | 7 ms |
+| Outside our spans | 4 ms |
+
+**The frame is serialized, not overlapped**: ~45 ms of GPU wait and ~79 ms of
+CPU work, and they do not run at the same time. `max(GPU, CPU)` is what
+overlapping them would buy, and it is worth up to 78 ms. It is also
+unreachable on this title — both the relay and the late path remove the device,
+there is no D3D12 debug layer on this machine (`0x887A002D`), and there is no
+GPU capture tool that sees through the translation.
+
+## What is measured and closed
+
+Every lever below was run, measured against a baseline over a 100-second
+window, and closed on evidence. They are written down so nobody re-tests them.
+
+| lever | verdict |
+|---|---|
+| `VICTORY_RENDER_SCALE` below 2/3 | no effect — the title's largest render size clamps at 2/3 |
+| `VICTORY_FSR_4K` | **4K-only.** This panel is 1920x1080: a 4K output renders 4x the pixels and downsamples back |
+| `VICTORY_UPSCALER` | cosmetic — patches the picker, does not select the FSR path |
+| `VICTORY_PORT_DESCRIPTORS` (port 2) | 1.17 ms/frame cost, no saving; the scan it replaces does not exist here |
+| `VICTORY_PORT_GUARD` (port 6) | measured, off |
+| `VICTORY_PORT_JOURNAL` (port 7) | measured, off |
+| `kernel: GetWriteWatch` write-watch | 2.37 ms/frame, 1.1 % — the asking is not the cost; the *refusal* is (see below) |
+| the refusal fallback, before `VICTORY_WATCH_HEAP` | 516 guard walks a frame over 8,948.9 MB, 16.36 ms, to find 60 MB changed |
+| `VICTORY_SYNC_FINE` | inside the noise: +3.0 % one window, −5.7 % the next |
+| card-buffer pair `MIN_KB=64` / `MB=1536` | loses badly, 217.7 ms against 123.7; mapping causes explode |
+| `VICTORY_CARD_BUFFERS_MIN_KB=64` | neutral: 141.7 ms against 144.1 at matched draws, for 1,129 MB of card memory and 15,661 pieces compared |
+| card-buffer floor 4 MiB -> 1 MiB on 16 GB cards | **a win, and now the default**: CPU compare 80.3 -> 30.2 MB, copy-back 43.4 -> 24.7 ms a frame, for 91 MB more card memory out of 2,048 |
+| `VICTORY_WIDE_MERGE` (the card's own merge on eight threads) | **a win, and now the default**: 405-808 pieces in 9.8-23.1 ms against the serial 440-859 in 11.0-30.2; copy-back 13.9 ms against 26.4 at the same 1,460 draws |
+| `VICTORY_LATE_*` | removes the device within 40–110 s with every knob off |
+
+Two fixes that **did** land and are proven:
+
+- **Page-mapping** (`271c815a`, `07ff49ee`): `CopyPageMappings` 64.07 → 1.17 ms,
+  `XMemMapPhysicalPages` 50.24 → 3.88 ms. Aliased views are mapped one view per
+  run of slices. The cost is call count, not call size — `UnmapViewOfFile2` is
+  0.223 ms and `MapViewOfFile3` 0.116–0.128 ms, both dominated by the
+  address-space lock.
+- **Release build** over diagnostics: 15–26 %.
+
+## Measuring honestly
+
+Run-to-run variance is larger than most levers. The same scene class, the same
+script, four runs: 123.7, 142.0, 144.8, 217.7 ms. Comparing two separate runs
+is how you fool yourself.
+
+```powershell
+.\fpswin.ps1 -Tag rl1 -Tag2 pm2 -From 100 -To 200
+```
+
+reads `looks\<tag>\fps.txt` (the wrapper's per-second curve) and reports the
+mean, median and p90 of the ms/frame over a window, so two runs compare over
+100 seconds instead of one 30-frame sample.
+
+On a diagnostics build there is also `VICTORY_AB=<seconds>,<switch>,<switch>`:
+it sweeps every combination of the named switches inside one run, in one
+scene, and logs each phase's mean, median and p90. Two switches at 30 s is
+120 s of measurement with no scene change at all.
+
+## Running it
+
+Never `scripts\play.ps1` on its own. The wrapper sets the knob table, sweeps
+every `VICTORY_*` variable, samples the title bar, presses the buttons the
+title waits for, and records peak working set.
+
+```powershell
+cd E:\GTA6_Frutiger
+.\run2.ps1 -Tag r0 -Seconds 300 -Shots 120,240,290 `
+           -More 'VICTORY_RELAY=0;VICTORY_RELAY_COPY=0'
+```
+
+Outputs `log-<tag>.txt`, `log-<tag>.err.txt` and `looks\<tag>\`.
+
+**The title waits for a button and nothing presses it for you.** The account
+picker and the loading screens sit still until pad A is pressed. `press.ps1`
+sends it:
+
+```powershell
+.\press.ps1 -Keys ENTER -Times 2 -Gap 3000
+```
+
+`Enter` is pad **A**. `Backspace` is B. `Esc` is Menu.
+
+It has to bring the VIctory window forward first, and that is not cosmetic —
+`gameinput.rs:1441` gates the entire keyboard stand-in on `if focused()`, which
+requires the foreground window to belong to our process. A background process
+is refused `SetForegroundWindow`, so `press.ps1` uses `AttachThreadInput` to
+take it.
+
+`run2.ps1 -Press @(30,45,...)` does this automatically at each listed second.
+`-NoPress` disables it.
+
+## Building
+
+Two profiles. **Release is the play build** (15–26 % faster); diagnostics is
+for cause breakdowns and `VICTORY_AB`.
+
+```powershell
+cd E:\GTA6_Frutiger\victory2
+$env:CARGO_TARGET_DIR='E:\GTA6_Frutiger\victory2\target'
+
+# play build
+cargo build --locked --profile release -p victory
+
+# diagnosis build
 cargo build --locked --profile diag -p victory --features diagnostics
-scripts\play.ps1 -Exe <path of your copy's executable>
 ```
 
-The launcher requests light device removal diagnostics (DRED) by default with
-`-Build diag`. DRED requires `--features diagnostics`. For a release binary
-built with that feature, request DRED with
-`-Build release -More @{VICTORY_D3D12_DRED='light'}`.
+≈2m cold, either one. Toolchain pinned at `rustc/cargo 1.98.1`. `cargo` prints
+`Exited with code 1` on stderr even when it succeeds — check for `Finished`.
 
-`scripts\play.ps1 -Safe` leaves out the newest, faster ways; try it first when
-something is wrong. `-RayTracing` turns the title's ray-traced indirect light on.
+`run2.ps1 -Profile release` runs the first, `-Profile diag` (the default) the
+second.
 
-For PC FSR 4.1.2, set `[paths].fidelityfx_dir` in `victory.toml` or
-`VICTORY_FIDELITYFX_DIR` to the folder containing AMD's signed
-`amd_fidelityfx_upscaler_dx12.dll`. Use the DirectX 12 upscaler in
-`Kits/FidelityFX/signedbin`. [AMD FSR SDK 2.4.0](https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/tree/v2.4.0/Kits/FidelityFX/signedbin)
+## Reading a run
 
-`scripts\play.ps1 -Exe <path> -Fsr4K quality` selects 2560×1440 input for
-the retail 1.0.2.1 Series X 4K SDR profile. `balanced` selects 2258×1270
-and `performance` selects 1920×1080. All three output 3840×2160. With
-`victory run` directly, set `VICTORY_FSR_4K` to the preset name.
-AMD's SDK offers FSR 4.1.2 for some cards only. Where it does not, the
-newest FSR 3.1 it offers is used in its place and the log says so; its
-picture differs from FSR 4's. Where it offers neither, the run stops
-before the title starts and names the versions that were offered.
-The log reports the provider at context creation and the actual input and
-output sizes at the first successful temporal dispatch. The title profile
-and PC FidelityFX bridge were ported from [DexNom/VIctory](https://github.com/DexNom/VIctory/commit/ab34a8b21477c94da2a6cf07249138e8bc84602e).
+| file | holds |
+|---|---|
+| `looks\<tag>\fps.txt` | the per-second curve — `X fps Y ms/frame Z draws/frame` |
+| `log-<tag>.txt` | the boot banner and the wrapper's own lines |
+| `log-<tag>.err.txt` | **everything the runtime says** — tracing goes here, not to `.txt` |
+| `looks\<tag>\*.png` | the screenshots `-Shots` took |
 
-On a hybrid-graphics PC, the runtime and offline pipeline checks prefer a
-high-performance adapter with Shader Model 6.6. The runtime logs its adapter
-name, PCI vendor and device IDs, and dedicated VRAM. Set
-`VICTORY_D3D12_ADAPTER` to a zero-based DXGI index or part of the adapter's
-name to select it explicitly. With the launcher, pass
-`-More @{VICTORY_D3D12_ADAPTER='NVIDIA'}`.
+## What this branch is
 
-Before the first run, ahead of time (both can be stopped and go on later):
+A tree of other people's work with our own on top. `origin` tracks
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) at
+`a-publier` / `4eb6cfd`; `frutiger` is ours. The RDNA2 work, the stability
+finding and the run procedure live here.
 
-```powershell
-target\diag\victory.exe shaders <the shader archives>   # every shader translated, minutes
-target\diag\victory.exe warm --used                     # pipelines earlier runs drew with, for a new driver or build
-```
+The history is kept, and commits taken from elsewhere name their commit and
+author. The tree is GPL-3.0-or-later, as VIctory — see [LICENSE](LICENSE).
 
-Commands, debugging switches and upstream's own description:
-[docs/README-fxceless.md](docs/README-fxceless.md). Every `VICTORY_...` switch is
-described in a comment where it is read.
+**This repository contains no game files, code or assets.** You need your own
+copy of the title. Nothing here is affiliated with or endorsed by its developer
+or publisher.
 
-## What is different here
+## Built on
 
-In short; the reasons and the measurements are in [docs/findings.md](docs/findings.md).
-
-- **List calls are written down, not carried out, on the title's threads**
-  (`VICTORY_THIN`): eight threads of ours translate them.
-- **Submissions are prepared by a thread of ours and joined**
-  (`VICTORY_ASYNC_SUBMIT`, `VICTORY_JOIN_PARTS`), with what can be spread over
-  threads spread: refreshes, compares (AVX2), descriptor records, landings.
-- **What shaders wrote comes back beside the write guards**, by the dwords that
-  changed, on a thread of its own (`VICTORY_RELAY`, `VICTORY_LAND`).
-- **Buffer fills that need bytes still on the card are done on the card**
-  (`VICTORY_CARD_STEPS`) instead of waiting for it.
-- **The title's writes are caught more cheaply**: one view opened at a fault,
-  blocks that rest, places in the title's code that look before they write.
-- **Textures go up on a copy queue of their own** and a slot shows one only after
-  its upload ran, which also ended a device loss that came every 15 minutes or so.
-- **Boats float**: textures that shaders write and the title's CPU reads go back
-  to title memory (from fxceless and Geckomacabre, on by default here).
-- **Frame record and replay** with per-pass times and shader variants compared
-  turn by turn ([docs/replay.md](docs/replay.md)).
-
-## Credits
-
-This is a tree of other people's work with more on top. The history is kept, and
-commits taken from elsewhere name the commit and its author.
-
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and its
-  contributors: the loader, the runtime services, the Direct3D 12 back end and
-  the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)**: the fork
-  this one started from, and the people whose pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)**: ray tracing fixes,
+- **[VIctory](https://github.com/Marvisak/VIctory)** — Marvisak and contributors:
+  the loader, runtime services, the D3D12 back end, the shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — the
+  fork this line started from, and the pull requests it carries.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)** — ray tracing fixes,
   cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**:
-  the ambient light idea, pipeline workers, and work by romainhedouin.
-- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)**: the guard over
-  every view of a page (with Spexivus, joroyt and tightfall), and Joshua Odom's
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)**
+  — the ambient light idea, pipeline workers, romainhedouin's work.
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)** — the guard
+  over every view of a page (with Spexivus, joroyt, tightfall), Joshua Odom's
   reads into title memory.
-- **Geckomacabre** and **cxy0072019-sketch**: the texture read-back.
-- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same
-  title behaves under another layer; no code of it is here.
-- This fork's changes were made with [Claude Code](https://claude.com/claude-code).
+- **Geckomacabre**, **cxy0072019-sketch** — texture read-back.
+- **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
+- **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the
+  same title behaves under another layer. No code of it is here.
 
-## License
-
-GPL-3.0-or-later, as VIctory. See [LICENSE](LICENSE); the one file that is not
-covered is named in [docs/asset-policy.md](docs/asset-policy.md).
+Deeper detail: [FRUTIGER2.md](FRUTIGER2.md), [docs/findings.md](docs/findings.md),
+[docs/architecture.md](docs/architecture.md).

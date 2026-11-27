@@ -172,7 +172,12 @@ pub(crate) fn cards() -> bool {
 /// - Unknown (`None`, e.g. WARP) or `<= 12 GiB` (8–12 GB cards, whose WDDM
 ///   budget is below 12 GiB): `(16, 512)` MiB, matching the 12 GB baseline.
 /// - `> 12 GiB` and `< 20 GiB` (16 GB cards, whose WDDM budget is typically
-///   ~13.5–15.2 GiB): `(4, 2048)` MiB.
+///   ~13.5–15.2 GiB): `(1, 2048)` MiB. The 4 MiB floor this tier had sent
+///   only the largest copies to the card, so every buffer between 1 and 4 MiB
+///   was still compared on the CPU and copied back through the bus: on an
+///   RX 6800 that was 50 MB of the 80 MB compared and 19 ms of the 43 ms of
+///   copy-back a frame (`cb1` -> `cb3`), for 91 MB more card memory out of
+///   2048.
 /// - `>= 20 GiB` (24–32+ GB cards): `(1, (budget_mb / 4).min(8192))` MiB,
 ///   capping at 25% of local budget (at most 8 GiB) so "before" twins (up to 2x)
 ///   still leave headroom for textures and render targets.
@@ -186,7 +191,7 @@ fn default_card_limits_mb(local_vram_budget: Option<u64>) -> (u64, u64) {
     if budget_mb <= TWELVE_GIB_MB {
         (16, 512)
     } else if budget_mb < TWENTY_GIB_MB {
-        (4, 2048)
+        (1, 2048)
     } else {
         (1, (budget_mb / 4).min(8192))
     }
@@ -212,7 +217,7 @@ fn resolve_card_limits(
 /// shaders write takes its size twice), both in bytes:
 /// `VICTORY_CARD_BUFFERS_MIN_MB` and `VICTORY_CARD_BUFFERS_MB`.
 /// Defaults scale with the adapter's local VRAM budget (16 MiB / 512 MiB on
-/// `<= 12 GiB` budgets, 4 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
+/// `<= 12 GiB` budgets, 1 MiB / 2048 MiB on 16 GB cards, 1 MiB / up to 8192 MiB
 /// on `>= 20 GiB` budgets), and explicit env vars always override.
 fn card_limits() -> (u64, u64) {
     static LIMITS: std::sync::OnceLock<(u64, u64)> = std::sync::OnceLock::new();
@@ -1626,6 +1631,19 @@ const WIDE_JOB: usize = 1 << 20;
 /// With [`wide_back`]: the snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
+
+/// Since the last frame line: calls of [`Shadow::nothing_new`], the
+/// nanoseconds they took on all threads, and the bytes of those that said
+/// nothing was new. What a flush of refreshes costs is these against the
+/// copies `Shadow::update` makes.
+#[cfg(feature = "diagnostics")]
+static CHECKED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`CHECKED`], taken.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn check_stats() -> [u64; 3] {
+    std::array::from_fn(|i| CHECKED[i].swap(0, Ordering::Relaxed))
+}
 
 /// With [`wide_back`], when a submission's refreshes are done and before
 /// its lists go to the card: takes the snapshots [`Shadow::writing`] noted.
@@ -3246,6 +3264,16 @@ impl Shadow {
         // inside this one with a copy of its own, a texture in it) is not
         // told: the card's writes are not seen by write watching.
         if self.place.is_some() {
+            // With `VICTORY_INPLACE_CONSTANTS` the range still goes into the
+            // flights' account of title memory their shaders may write
+            // (nothing is snapshot or copied back for it: `writing`,
+            // `copy_back` and `copy_back_done` pass over a copy in place),
+            // so that what reads or writes it on the CPU at a later
+            // submission waits for them as it does for a copy's range.
+            if crate::inplace::constants_on() {
+                let len = len.min(self.left(address));
+                list.defer_gpu_write(self, address as usize, len as usize);
+            }
             return;
         }
         self.written.store(true, Ordering::Relaxed);
@@ -3962,6 +3990,17 @@ impl Shadow {
         if self.place.is_some() {
             return 0;
         }
+        // Flights in the air are reading these copies right now (`late`):
+        // rewriting them under a command that is already running is a
+        // DXGI_ERROR_DEVICE_RESET with no debug-layer error and no
+        // breadcrumbs (`host::hold_refresh`). The copy keeps the bytes the
+        // flights were handed; the next refresh after they settle brings it
+        // up to date.
+        if crate::host::hold_refresh() {
+            #[cfg(feature = "diagnostics")]
+            crate::copystat::add(crate::copystat::C::HeldRefresh, len as u64);
+            return 0;
+        }
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         if from >= to {
@@ -3985,6 +4024,10 @@ impl Shadow {
                 if a > at {
                     bytes += self.update_free(at, a);
                 }
+                // Inside the range the title's own writes are the input the
+                // shader reads: taken in, though the range belongs to the
+                // card (`take_title_writes`).
+                bytes += self.take_title_writes(a.max(from), e.min(to));
                 at = at.max(e);
             }
             if at < to {
@@ -3995,10 +4038,61 @@ impl Shadow {
         self.update_free(from, to)
     }
 
+    /// The title's CPU writes inside `[from, to)` where shaders are writing
+    /// too: copied into the copy, since [`Shadow::update`] skips the whole
+    /// range otherwise and the card would read the bytes from before them.
+    ///
+    /// A range shaders write is the card's: the refresh leaves it alone so
+    /// the card's output is not clobbered before it is merged back. But the
+    /// title writes that range as well — a constants fill, a matrix — and
+    /// those bytes are what the shader reads. Taking only the pages the
+    /// write journal names written since they were last copied leaves the
+    /// card's own output alone.
+    ///
+    /// `VICTORY_PENDING_TAKE=0` turns it off (the A/B, and the way back).
+    fn take_title_writes(&self, from: usize, to: usize) -> usize {
+        /// Ranges bigger than this are the card's alone: asking about all of
+        /// one every submission is what the gap-by-gap refresh exists to
+        /// avoid (the 174 MB heap's views are declared whole).
+        const MOST: usize = 256 * 1024;
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        if from >= to || to - from > MOST {
+            return 0;
+        }
+        if !*ON.get_or_init(|| std::env::var_os("VICTORY_PENDING_TAKE").is_none_or(|v| v != "0")) {
+            return 0;
+        }
+        let Some((now, written)) = crate::watch::writes(from, to, true) else {
+            return 0;
+        };
+        if written.is_empty() {
+            return 0;
+        }
+        #[cfg(feature = "diagnostics")]
+        crate::copystat::add(crate::copystat::C::PendingTaken, (to - from) as u64);
+        self.copy_stale(from, to, now, &written)
+    }
+
     /// Whether [`Shadow::update`] of `[address, address + len)` would copy
     /// nothing, and knows it without asking anything
     /// (`crate::watch::nothing_new`). `false` if it would have to ask.
     pub(crate) fn nothing_new(&self, address: usize, len: usize) -> bool {
+        #[cfg(feature = "diagnostics")]
+        let began = std::time::Instant::now();
+        let same = self.nothing_new_at(address, len);
+        #[cfg(feature = "diagnostics")]
+        {
+            CHECKED[0].fetch_add(1, Ordering::Relaxed);
+            CHECKED[1].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+            if same {
+                CHECKED[2].fetch_add(len as u64, Ordering::Relaxed);
+            }
+        }
+        same
+    }
+
+    /// [`Shadow::nothing_new`], as it is: the caller counts what it cost.
+    fn nothing_new_at(&self, address: usize, len: usize) -> bool {
         if self.place.is_some() {
             return true;
         }
@@ -4082,9 +4176,19 @@ impl Shadow {
         static SAID: AtomicU64 = AtomicU64::new(0);
         let start = self.start as usize;
         let mut title = [0u8; SAMPLE];
+        // Blocks the card is writing (or wrote and the merge has not taken
+        // yet) are expected to differ from title memory: that is the merge
+        // direction, not a stale read. The instrument is for copies the card
+        // only reads.
+        let pending: Vec<(usize, usize)> =
+            self.pending.lock().unwrap_or_else(|e| e.into_inner()).iter().copied().collect();
         let mut at = from;
         while at < to {
             let n = SAMPLE.min(to - at);
+            if pending.iter().any(|&(a, e)| a < at + n && e > at) {
+                at = (at / PAGE + 1) * PAGE;
+                continue;
+            }
             if crate::host::read_into(at as *const u8, &mut title[..n]) {
                 // SAFETY: `[from, to)` lies inside the buffer (`update`),
                 // so these bytes are inside the copy's mapping.
@@ -5246,6 +5350,18 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         drop(map);
         return loose(address, end, len <= 1, any);
     };
+    // With `VICTORY_INPLACE_CONSTANTS`, for a buffer that has no copy yet:
+    // whether no title buffer in its pages has one either (the constants
+    // heap opens a region only then: one memory, one form). Read before the
+    // entry is taken mutably.
+    let fresh = crate::inplace::constants_on() && {
+        let entry_end = map.get(&key).map_or(key.0, |entry| entry.end);
+        let (at, to) = crate::inplace::pages_of_range(key.0, entry_end - key.0);
+        let copied = |entry: &Entry| entry.shadow.as_ref().is_some_and(|s| !s.in_place());
+        map.get(&key).is_some_and(|entry| entry.shadow.is_none())
+            && !map.range((at, 0)..(to, 0)).any(|(_, entry)| copied(entry))
+            && !map.range(..(at, 0)).rev().take(256).any(|(_, entry)| entry.end > at && copied(entry))
+    };
     let entry = map.get_mut(&key)?;
     if entry.shadow.is_none() {
         let len = entry.end - key.0;
@@ -5257,6 +5373,12 @@ fn lookup(address: u64, len: u64, any: bool) -> Option<Arc<Shadow>> {
         // memory. Not the big ones `cards` puts in the card's memory: those
         // are read too often to stay in the PC's.
         let big = cards() && (size >= card_limits().0 || card_all());
+        // The title's constants heap, and what lies inside it, in place
+        // whatever its size (`crate::inplace::constants_on`).
+        if let Some(placed) = crate::inplace::place_constants(key.0, len, fresh) {
+            entry.shadow = Some(Arc::new(Shadow::placed(placed, key.0, len, false)));
+            return entry.shadow.clone();
+        }
         // Renderer port 1 (`crate::port`, `VICTORY_PORT_CONSTANTS=1`): the
         // title's 32-bit graphics heap in place, big or not.
         if let Some(placed) = crate::port::place_for(key.0, len, false) {
@@ -5757,10 +5879,13 @@ mod window_tests {
         assert_eq!(default_card_limits_mb(Some(12 * GIB)), (16, 512));
 
         // 16 GB tier (> 12 GiB, < 20 GiB), including WDDM budgets around 13.5–15 GiB.
-        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (4, 2048));
-        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (4, 2048));
+        // 1 MiB min: the 4 MiB floor left every copy between 1 and 4 MiB on the
+        // CPU (`cb3` on an RX 6800: 50 MB of 80 MB compared, 19 ms of 43 ms of
+        // copy-back a frame, for 91 MB more card memory out of 2048).
+        assert_eq!(default_card_limits_mb(Some(13 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(14 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(15 * GIB)), (1, 2048));
+        assert_eq!(default_card_limits_mb(Some(16 * GIB)), (1, 2048));
 
         // 24–32+ GB tier (>= 20 GiB): 1 MiB min, 25% of budget capped at 8192 MiB.
         assert_eq!(default_card_limits_mb(Some(20 * GIB)), (1, 5120));
