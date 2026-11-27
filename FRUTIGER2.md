@@ -1,14 +1,13 @@
 # Frutiger2
 
 VIctory, tuned for an RX 6800 / RDNA2, running the GTA VI Xbox Series X build
-`1.0.2.1` natively on Windows. Fork of
-[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD),
-branch `a-publier`, HEAD `4eb6cfd`.
+`1.0.2.1` natively on Windows. Built on
+[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)
+at `a-publier` / `4eb6cfd`.
 
-This branch is where the RDNA2 work lives. `origin` tracks Belobug; `frutiger`
-is ours.
+This is where the RDNA2 work lives.
 
-## State, 2026-11-27
+## State, 2026-11-28
 
 The game boots, reaches the world, renders correctly, and **stays up**. The
 device-reset problem that killed every run is understood and has a working
@@ -16,9 +15,10 @@ configuration. Frame rate is the open problem.
 
 | | |
 |---|---|
-| Boot to world | ~140 s, with Enter pressed through the account picker |
-| Stability | 300 s in world, no device removal |
-| Frame rate in world | 3–5 fps, 1200–4100 draws/frame |
+| Boot to world | ~67 s, with Enter pressed through the account picker |
+| Stability | 240 s in world, no device removal, every run |
+| Frame rate in world | 4–10 fps, 900–6500 draws/frame |
+| Mean frame, release build | 198 ms (100–200 s window) |
 | Peak working set | ~21 GB |
 
 ## Hardware

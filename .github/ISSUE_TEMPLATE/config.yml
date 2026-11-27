@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: The numbers, before you file
+    url: https://github.com/thaqifT/Frutiger2/blob/main/FRUTIGER2.md
+    about: What has been measured, what has been closed, and why. Most levers are already in here.
+  - name: The evidence
+    url: https://github.com/thaqifT/Frutiger2/blob/main/docs/findings.md
+    about: Every run, every number, and the reasoning that connects them.

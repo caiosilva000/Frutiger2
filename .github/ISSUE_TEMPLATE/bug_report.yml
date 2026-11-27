@@ -1,0 +1,84 @@
+name: Bug report
+description: Something crashed, reset the device, or rendered wrong
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Read [FRUTIGER2.md](https://github.com/thaqifT/Frutiger2/blob/main/FRUTIGER2.md)
+        and [docs/findings.md](https://github.com/thaqifT/Frutiger2/blob/main/docs/findings.md) first.
+        Most levers here have already been run and closed with numbers.
+
+        **Do not attach game files, dumps or extracted assets.**
+
+  - type: input
+    id: commit
+    attributes:
+      label: Commit
+      description: The commit you built. `git rev-parse --short HEAD`.
+      placeholder: 964d014f
+    validations:
+      required: true
+
+  - type: dropdown
+    id: profile
+    attributes:
+      label: Build profile
+      options:
+        - release (the play build)
+        - diag + diagnostics
+        - other
+    validations:
+      required: true
+
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU and driver
+      description: Card, VRAM, and the driver version as Windows reports it.
+      placeholder: Radeon RX 6800 16 GB, 32.0.21045.29003
+    validations:
+      required: true
+
+  - type: textarea
+    id: knobs
+    attributes:
+      label: Knobs
+      description: Every `VICTORY_*` variable you set, and how you set it.
+      placeholder: |
+        -More 'VICTORY_RELAY=0;VICTORY_RELAY_COPY=0'
+      render: powershell
+    validations:
+      required: true
+
+  - type: textarea
+    id: command
+    attributes:
+      label: The exact run
+      description: The full command line, unchanged.
+      render: powershell
+    validations:
+      required: true
+
+  - type: textarea
+    id: symptom
+    attributes:
+      label: What happened
+      description: |
+        What the title bar said, second by second, and how the run ended.
+        If it was a device removal, give the HRESULT — 0x887A0007, 0x887A0005
+        and 0x887A0006 are three different faults.
+    validations:
+      required: true
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Log tail
+      description: |
+        The last few hundred lines of `log-<tag>.err.txt` around the failure,
+        and the window from `looks\<tag>\fps.txt`. Tracing goes to stderr —
+        the `.txt` file will not have it.
+      render: text
+    validations:
+      required: true
