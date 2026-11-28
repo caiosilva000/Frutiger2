@@ -1,9 +1,9 @@
-﻿<p align="center">
+<p align="center">
   <img src="docs/banner.png" alt="Frutiger2" width="720">
 </p>
 
 <p align="center">
-  <b>GTA VI â€” the Xbox Series X build, running natively on Windows, on an RX 6800.</b><br>
+  <b>GTA VI — the Xbox Series X build, running natively on Windows, on an RX 6800.</b><br>
   Not streamed. Not a virtual machine. Not a screenshot. The title's own code, executed,<br>
   with its renderer translated to Direct3D 12 as it runs.
 </p>
@@ -18,32 +18,32 @@
 
 ---
 
-**FrutigerÂ²** is a branch of the [VIctory](https://github.com/Marvisak/VIctory) line, tuned from the metal up for **RDNA2**. Everything upstream aims at RDNA4 and a 24 GB card. This is what happens when the same title meets a 6800 and 32 GB of system RAM â€” and the answers are different.
+**Frutiger²** is a branch of the [VIctory](https://github.com/Marvisak/VIctory) line, tuned from the metal up for **RDNA2**. Everything upstream aims at RDNA4 and a 24 GB card. This is what happens when the same title meets a 6800 and 32 GB of system RAM — and the answers are different.
 
 |  |  |
 |---|---|
 | **GPU** | Radeon RX 6800, 16 GB, RDNA2 |
 | **CPU** | Ryzen 7 5800X |
 | **RAM** | 31.9 GiB |
-| **Display** | 1920Ã—1080 |
+| **Display** | 1920×1080 |
 | **Driver** | `32.0.21045.29003` |
 | **Boot to world** | ~67 s |
 | **Stability** | **240 s in world, zero device removals, every run** |
-| **Frame rate in world** | 4â€“10 fps, 900â€“6500 draws/frame |
-| **Mean frame, release build** | **198 ms** (100â€“200 s window) |
+| **Frame rate in world** | 4–10 fps, 900–6500 draws/frame |
+| **Mean frame, release build** | **198 ms** (100–200 s window) |
 | **Peak working set** | ~21 GB |
 
-The picture is correct â€” beach, water, character, lighting, colour. It renders the scene the title built. Frame rate is the open problem, and it is a throughput problem, not a correctness one.
+The picture is correct — beach, water, character, lighting, colour. It renders the scene the title built. Frame rate is the open problem, and it is a throughput problem, not a correctness one.
 
-> **`--profile release` is the play build.** It is 15â€“26 % faster than the diagnostics build on the same script and the same scene class, on *more* draws in both windows measured. Diagnostics stays for cause breakdowns; release is what runs when the question is "is it faster".
+> **`--profile release` is the play build.** It is 15–26 % faster than the diagnostics build on the same script and the same scene class, on *more* draws in both windows measured. Diagnostics stays for cause breakdowns; release is what runs when the question is "is it faster".
 
 ---
 
 ## The finding
 
-Every run used to die. 48 s, 77 s, 125 s â€” always the same way. No TDR, no entry in `LiveKernelReports`, nothing in the Windows event log. The driver resets the device itself, mid-compile, and the first thing our code hears about it is a `DEVICE_SUSPENDED` from a call that has nothing to do with the reset.
+Every run used to die. 48 s, 77 s, 125 s — always the same way. No TDR, no entry in `LiveKernelReports`, nothing in the Windows event log. The driver resets the device itself, mid-compile, and the first thing our code hears about it is a `DEVICE_SUSPENDED` from a call that has nothing to do with the reset.
 
-The last completed pipeline compiles before death took **1392 ms, 2735 ms, 700 ms**. A healthy D3D12 compile is 10â€“100 ms. Those numbers are a driver already in trouble, not the cause of it.
+The last completed pipeline compiles before death took **1392 ms, 2735 ms, 700 ms**. A healthy D3D12 compile is 10–100 ms. Those numbers are a driver already in trouble, not the cause of it.
 
 **It was concurrency.** Seven host layers run by default, and not one of them is touched by `-Safe`:
 
@@ -53,7 +53,7 @@ VICTORY_RELAY_COPY     VICTORY_MAP_THREADS  VICTORY_JOIN_COPIES
 VICTORY_UPLOAD_AHEAD
 ```
 
-All seven off: 282 s, no reset, past every previous death by more than 2Ã—. Then narrowed â€” **only the relay's send-ahead off**, everything else at full speed: **300 s, zero device removals, time limit hit.**
+All seven off: 282 s, no reset, past every previous death by more than 2×. Then narrowed — **only the relay's send-ahead off**, everything else at full speed: **300 s, zero device removals, time limit hit.**
 
 So the kill is one line:
 
@@ -63,7 +63,7 @@ So the kill is one line:
 
 `VICTORY_THIN=1`, `VICTORY_ASYNC_SUBMIT=1`, `VICTORY_JOIN_PARTS=8` and `VICTORY_UPLOAD_AHEAD=1` all stay on. They were never the problem, and turning them off costs frame rate for nothing.
 
-`VICTORY_PIPELINE_WORKERS` is also innocent â€” it defaults to two thirds of logical processors, 10 threads inside AMD's compiler at once, and the title survives with all ten running. The compile storm is a symptom. It was never the killer.
+`VICTORY_PIPELINE_WORKERS` is also innocent — it defaults to two thirds of logical processors, 10 threads inside AMD's compiler at once, and the title survives with all ten running. The compile storm is a symptom. It was never the killer.
 
 ---
 
@@ -82,7 +82,7 @@ The honest breakdown, from `VICTORY_TIMELINE` on a diagnostics run at 204.6 ms/f
 | Resetting a host list, the lists' steps | 7 ms |
 | Outside our spans | 4 ms |
 
-**The frame is serialized, not overlapped:** ~45 ms of GPU wait and ~79 ms of CPU work, and they do not run at the same time. `max(GPU, CPU)` is what overlapping them would buy, and it is worth up to 78 ms. It is also unreachable on this title â€” both the relay and the late path remove the device, there is no D3D12 debug layer on this machine (`0x887A002D`), and there is no GPU capture tool that sees through the translation.
+**The frame is serialized, not overlapped:** ~45 ms of GPU wait and ~79 ms of CPU work, and they do not run at the same time. `max(GPU, CPU)` is what overlapping them would buy, and it is worth up to 78 ms. It is also unreachable on this title — both the relay and the late path remove the device, there is no D3D12 debug layer on this machine (`0x887A002D`), and there is no GPU capture tool that sees through the translation.
 
 ---
 
@@ -92,25 +92,25 @@ Every lever below was run, measured against a baseline over a 100-second window,
 
 | Lever | Verdict |
 |---|---|
-| `VICTORY_RENDER_SCALE` below 2/3 | no effect â€” the title's largest render size clamps at 2/3 |
-| `VICTORY_FSR_4K` | **4K-only.** This panel is 1920Ã—1080: a 4K output renders 4Ã— the pixels and downsamples back |
-| `VICTORY_UPSCALER` | cosmetic â€” patches the picker, does not select the FSR path |
+| `VICTORY_RENDER_SCALE` below 2/3 | no effect — the title's largest render size clamps at 2/3 |
+| `VICTORY_FSR_4K` | **4K-only.** This panel is 1920×1080: a 4K output renders 4× the pixels and downsamples back |
+| `VICTORY_UPSCALER` | cosmetic — patches the picker, does not select the FSR path |
 | `VICTORY_PORT_DESCRIPTORS` (port 2) | 1.17 ms/frame cost, no saving; the scan it replaces does not exist here |
 | `VICTORY_PORT_GUARD` (port 6) | measured, off |
 | `VICTORY_PORT_JOURNAL` (port 7) | measured, off |
-| `kernel: GetWriteWatch` write-watch | 2.37 ms/frame, 1.1 % â€” the asking is not the cost; the *refusal* is |
+| `kernel: GetWriteWatch` write-watch | 2.37 ms/frame, 1.1 % — the asking is not the cost; the *refusal* is |
 | the refusal fallback, before `VICTORY_WATCH_HEAP` | 516 guard walks a frame over 8,948.9 MB, 16.36 ms, to find 60 MB changed |
-| `VICTORY_SYNC_FINE` | inside the noise: +3.0 % one window, âˆ’5.7 % the next |
+| `VICTORY_SYNC_FINE` | inside the noise: +3.0 % one window, −5.7 % the next |
 | card-buffer pair `MIN_KB=64` / `MB=1536` | loses badly, 217.7 ms against 123.7; mapping causes explode |
 | `VICTORY_CARD_BUFFERS_MIN_KB=64` | neutral: 141.7 ms against 144.1 at matched draws, for 1,129 MB of card memory and 15,661 pieces compared |
-| card-buffer floor 4 MiB â†’ 1 MiB on 16 GB cards | **a win, and now the default**: CPU compare 80.3 â†’ 30.2 MB, copy-back 43.4 â†’ 24.7 ms a frame, for 91 MB more card memory out of 2,048 |
-| `VICTORY_WIDE_MERGE` (the card's own merge on eight threads) | **a win, and now the default**: 405â€“808 pieces in 9.8â€“23.1 ms against the serial 440â€“859 in 11.0â€“30.2; copy-back 13.9 ms against 26.4 at the same 1,460 draws |
-| `VICTORY_LATE_*` | removes the device within 40â€“110 s with every knob off |
+| card-buffer floor 4 MiB → 1 MiB on 16 GB cards | **a win, and now the default**: CPU compare 80.3 → 30.2 MB, copy-back 43.4 → 24.7 ms a frame, for 91 MB more card memory out of 2,048 |
+| `VICTORY_WIDE_MERGE` (the card's own merge on eight threads) | **a win, and now the default**: 405–808 pieces in 9.8–23.1 ms against the serial 440–859 in 11.0–30.2; copy-back 13.9 ms against 26.4 at the same 1,460 draws |
+| `VICTORY_LATE_*` | removes the device within 40–110 s with every knob off |
 
 Two fixes that **did** land and are proven:
 
-- **Page-mapping** (`271c815a`, `07ff49ee`) â€” `CopyPageMappings` 64.07 â†’ 1.17 ms, `XMemMapPhysicalPages` 50.24 â†’ 3.88 ms. Aliased views are mapped one view per run of slices. The cost is call count, not call size: `UnmapViewOfFile2` is 0.223 ms and `MapViewOfFile3` 0.116â€“0.128 ms, both dominated by the address-space lock.
-- **Release build** over diagnostics â€” 15â€“26 %.
+- **Page-mapping** (`271c815a`, `07ff49ee`) — `CopyPageMappings` 64.07 → 1.17 ms, `XMemMapPhysicalPages` 50.24 → 3.88 ms. Aliased views are mapped one view per run of slices. The cost is call count, not call size: `UnmapViewOfFile2` is 0.223 ms and `MapViewOfFile3` 0.116–0.128 ms, both dominated by the address-space lock.
+- **Release build** over diagnostics — 15–26 %.
 
 ---
 
@@ -147,7 +147,7 @@ Outputs `log-<tag>.txt`, `log-<tag>.err.txt` and `looks\<tag>\`.
 
 `Enter` is pad **A**. `Backspace` is B. `Esc` is Menu.
 
-It has to bring the VIctory window forward first, and that is not cosmetic â€” `gameinput.rs:1441` gates the entire keyboard stand-in on `if focused()`, which requires the foreground window to belong to our process. A background process is refused `SetForegroundWindow`, so `press.ps1` uses `AttachThreadInput` to take it.
+It has to bring the VIctory window forward first, and that is not cosmetic — `gameinput.rs:1441` gates the entire keyboard stand-in on `if focused()`, which requires the foreground window to belong to our process. A background process is refused `SetForegroundWindow`, so `press.ps1` uses `AttachThreadInput` to take it.
 
 `run2.ps1 -Press @(30,45,...)` does this automatically at each listed second. `-NoPress` disables it.
 
@@ -165,7 +165,7 @@ cargo build --locked --profile release -p victory
 cargo build --locked --profile diag -p victory --features diagnostics
 ```
 
-â‰ˆ2m cold, either one. Toolchain pinned at `rustc/cargo 1.98.1`. `cargo` prints `Exited with code 1` on stderr even when it succeeds â€” check for `Finished`.
+≈2m cold, either one. Toolchain pinned at `rustc/cargo 1.98.1`. `cargo` prints `Exited with code 1` on stderr even when it succeeds — check for `Finished`.
 
 `run2.ps1 -Profile release` runs the first, `-Profile diag` (the default) the second.
 
@@ -177,9 +177,9 @@ Point `victory.toml` at your own copy of the title and your own cache directory.
 
 | File | Holds |
 |---|---|
-| `looks\<tag>\fps.txt` | the per-second curve â€” `X fps Y ms/frame Z draws/frame` |
+| `looks\<tag>\fps.txt` | the per-second curve — `X fps Y ms/frame Z draws/frame` |
 | `log-<tag>.txt` | the boot banner and the wrapper's own lines |
-| `log-<tag>.err.txt` | **everything the runtime says** â€” tracing goes here, not to `.txt` |
+| `log-<tag>.err.txt` | **everything the runtime says** — tracing goes here, not to `.txt` |
 | `looks\<tag>\*.png` | the screenshots `-Shots` took |
 
 ---
@@ -188,7 +188,7 @@ Point `victory.toml` at your own copy of the title and your own cache directory.
 
 A tree of other people's work with our own on top, imported from [Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD) at `a-publier` / `4eb6cfd`. The RDNA2 work, the stability finding and the run procedure live here.
 
-History starts at the import. Commits taken from elsewhere name their commit and author. The tree is **GPL-3.0-or-later**, as VIctory â€” see [LICENSE](LICENSE).
+History starts at the import. Commits taken from elsewhere name their commit and author. The tree is **GPL-3.0-or-later**, as VIctory — see [LICENSE](LICENSE).
 
 > **This repository contains no game files, code or assets.** You need your own copy of the title. Nothing here is affiliated with or endorsed by its developer or publisher.
 
@@ -196,17 +196,17 @@ History starts at the import. Commits taken from elsewhere name their commit and
 
 ## Built on
 
-- **[VIctory](https://github.com/Marvisak/VIctory)** â€” Marvisak and contributors: the loader, runtime services, the D3D12 back end, the shader recompiler.
-- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** â€” the fork this line started from, and the pull requests it carries.
-- **[DexNom/VIctory](https://github.com/DexNom/VIctory)** â€” ray tracing fixes, cube gradients, sparse textures.
-- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** â€” the ambient light idea, pipeline workers, romainhedouin's work.
-- **[myokex/victory-amd](https://github.com/myokex/victory-amd)** â€” the guard over every view of a page (with Spexivus, joroyt, tightfall), Joshua Odom's reads into title memory.
-- **Geckomacabre**, **cxy0072019-sketch** â€” texture read-back.
+- **[VIctory](https://github.com/Marvisak/VIctory)** — Marvisak and contributors: the loader, runtime services, the D3D12 back end, the shader recompiler.
+- **[fxceless/victory-fork](https://github.com/fxceless/victory-fork)** — the fork this line started from, and the pull requests it carries.
+- **[DexNom/VIctory](https://github.com/DexNom/VIctory)** — ray tracing fixes, cube gradients, sparse textures.
+- **[Belobug/VIctory-Belobug-AMD](https://github.com/Belobug/VIctory-Belobug-AMD)** — the ambient light idea, pipeline workers, romainhedouin's work.
+- **[myokex/victory-amd](https://github.com/myokex/victory-amd)** — the guard over every view of a page (with Spexivus, joroyt, tightfall), Joshua Odom's reads into title memory.
+- **Geckomacabre**, **cxy0072019-sketch** — texture read-back.
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another layer. No code of it is here.
 
 ---
 
 <p align="center">
-  <sub>Deeper detail: <a href="FRUTIGER2.md">FRUTIGER2.md</a> Â· <a href="docs/findings.md">docs/findings.md</a> Â· <a href="docs/architecture.md">docs/architecture.md</a></sub>
+  <sub>Deeper detail: <a href="FRUTIGER2.md">FRUTIGER2.md</a> · <a href="docs/findings.md">docs/findings.md</a> · <a href="docs/architecture.md">docs/architecture.md</a></sub>
 </p>
