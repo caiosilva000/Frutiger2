@@ -7,6 +7,10 @@ at `a-publier` / `4eb6cfd`.
 
 This is where the RDNA2 work lives.
 
+The Neptune line is a sibling: same `Marvisak/VIctory` root, different ports,
+different hardware. What each one found and what it means here:
+[docs/neptune.md](docs/neptune.md).
+
 ## State, 2026-11-28
 
 The game boots, reaches the world, renders correctly, and **stays up**. The

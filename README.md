@@ -205,8 +205,10 @@ History starts at the import. Commits taken from elsewhere name their commit and
 - **[FQY55kai/ZJOU-VICTORY](https://github.com/FQY55kai/ZJOU-VICTORY)**.
 - **[XCL](https://github.com/ivall/xcl)** (GPL-2.0-only) was read for how the same title behaves under another layer. No code of it is here.
 
+**Sibling lines.** [Neptune (VIctory Edit.)](https://github.com/zm0kiemedia/Neptune_VI) by Traffic and imgone, ported by zm0kie — same root, NVIDIA target, and a different answer to why the device goes away. [neptune-fps](https://github.com/clankenjoyer/neptune-fps) carries a lazy copy-back that attacks the same line ours does. [VIctory-Hydra](https://github.com/ToLIManl/VIctory-Hydra) merges several forks into one. What each of them found, and what it means for an RX 6800: [docs/neptune.md](docs/neptune.md).
+
 ---
 
 <p align="center">
-  <sub>Deeper detail: <a href="FRUTIGER2.md">FRUTIGER2.md</a> · <a href="docs/findings.md">docs/findings.md</a> · <a href="docs/architecture.md">docs/architecture.md</a></sub>
+  <sub>Deeper detail: <a href="FRUTIGER2.md">FRUTIGER2.md</a> · <a href="docs/findings.md">docs/findings.md</a> · <a href="docs/architecture.md">docs/architecture.md</a> · <a href="docs/neptune.md">docs/neptune.md</a></sub>
 </p>
